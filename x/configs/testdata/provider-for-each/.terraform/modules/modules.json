@@ -1,0 +1,14 @@
+{
+  "Modules": [
+    {
+      "Key": "",
+      "Source": "",
+      "Dir": "."
+    },
+    {
+      "Key": "mod_warning",
+      "Source": "./mod",
+      "Dir": "testdata/provider-for-each/mod"
+    }
+  ]
+}
