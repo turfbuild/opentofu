@@ -116,6 +116,10 @@ func checkVersionRequirements(body hcl.Body, expectedVersion *hcVersion.Version)
 			// in OpenTofu-specific files, because otherwise we assume they
 			// are intended to constrain our predecessor instead.
 			if ext := tofuFileExt(block.DefRange.Filename); ext == "" {
+				// Downstream: a host that set the Terraform version it is
+				// compatible with has a .tf file's constraint checked
+				// against that. Nothing is set in OpenTofu itself.
+				diags = append(diags, checkHostTerraformVersionRequirement(block)...)
 				continue // not an OpenTofu-specific file
 			}
 
