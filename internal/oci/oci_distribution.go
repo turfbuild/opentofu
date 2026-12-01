@@ -38,21 +38,37 @@ import (
 type OCICredsPolicyBuilder func(context.Context) (ociauthconfig.CredentialsConfigs, error)
 
 var ociReposMu sync.Mutex
-var ociRepos map[ociRepoKey]ociRepositoryStore
+var ociRepos map[ociRepoKey]ociRepoEntry
 
 type ociRepoKey struct {
 	registryDomain, repositoryName string
+}
+
+// ociRepoEntry is a previously-instantiated store and the credentials source
+// its client was built with, nil for none.
+type ociRepoEntry struct {
+	store      ociRepositoryStore
+	credSource ociauthconfig.CredentialsSource
 }
 
 // GetOCIRepositoryStore instantiates a [getproviders.OCIRepositoryStore] implementation to use
 // when accessing the given repository on the given registry, using the given OCI credentials
 // policy to decide which credentials to use.
 //
-// This function attempts to reuse previously-instantiated stores for a given registry
-// domain and repository name, and so it effectively assumes that all calls through the
-// life of the program will have the same credsPolicy argument. That assumption should
-// hold because in practice we only create a single credsPolicy per execution, based on
-// the CLI Configuration, and use it in both module_source.go and provider_source.go.
+// This function reuses a previously-instantiated store for a given registry domain and
+// repository name only while credsPolicy selects the same fixed credentials for it as the
+// store was built with ([ociauthconfig.SameFixedCredentials]): the same static credentials,
+// or none. When credsPolicy selects other credentials the store is replaced with a new one,
+// and a store whose credentials come from a credential helper is never reused, since only
+// asking the helper again tells whether its answer still stands. Selecting a source never
+// runs a credential helper; a new store's client asks it at its first request.
+//
+// Upstream kept the first store, and the credentials it was built with, for the life of
+// the process, which for tofu is one command. A downstream host outlives a credentials
+// change, reads the policy again at each request, and so reaches the repository with the
+// new credentials without a restart. For tofu itself the difference is that an ambient
+// Docker-style config file edited during a command is followed, and that a credential
+// helper is asked once for each store requested rather than once for each repository.
 func GetOCIRepositoryStore(ctx context.Context, registryDomain, repositoryName string, credsPolicy ociauthconfig.CredentialsConfigs) (ociRepositoryStore, error) {
 	// We currently use the ORAS-Go library to satisfy both the [getproviders.OCIRepositoryStore]
 	// and [getmodules.OCIRepositoryStore] interfaces, which is easy because those interfaces
@@ -63,14 +79,19 @@ func GetOCIRepositoryStore(ctx context.Context, registryDomain, repositoryName s
 	ociReposMu.Lock()
 	defer ociReposMu.Unlock()
 	if ociRepos == nil {
-		ociRepos = make(map[ociRepoKey]ociRepositoryStore)
+		ociRepos = make(map[ociRepoKey]ociRepoEntry)
 	}
+	credSource, credSourceErr := ociCredentialsSourceForRepository(ctx, registryDomain, repositoryName, credsPolicy)
 	// Reused cached store if possible, since that potentially allows us to
 	// reuse a previously-issued temporary auth token and thus skip a few
-	// session-setup roundtrips to the registry API.
+	// session-setup roundtrips to the registry API. Only a store built with
+	// the fixed credentials just selected is reused. A store keeps the token
+	// it was issued until the registry answers 401, so one built with other
+	// credentials, or with a helper's earlier answer, would go on sending a
+	// token the registry may answer with 403 instead.
 	key := ociRepoKey{registryDomain, repositoryName}
-	if store, ok := ociRepos[key]; ok {
-		return store, nil
+	if entry, ok := ociRepos[key]; ok && credSourceErr == nil && ociauthconfig.SameFixedCredentials(entry.credSource, credSource) {
+		return entry.store, nil
 	}
 
 	ctx, span := tracing.Tracer().Start(
@@ -93,11 +114,11 @@ func GetOCIRepositoryStore(ctx context.Context, registryDomain, repositoryName s
 		log.Printf("[DEBUG] OCI registry client will consider credentials from %s", cfg.CredentialsConfigLocationForUI())
 	}
 
-	client, err := getOCIRepositoryORASClient(ctx, registryDomain, repositoryName, credsPolicy)
-	if err != nil {
-		tracing.SetSpanError(span, err)
-		return nil, err
+	if credSourceErr != nil {
+		tracing.SetSpanError(span, credSourceErr)
+		return nil, credSourceErr
 	}
+	client := newOCIRepositoryORASClient(ctx, registryDomain, credSource)
 	reg, err := orasRemote.NewRegistry(registryDomain)
 	if err != nil {
 		tracing.SetSpanError(span, err)
@@ -121,7 +142,8 @@ func GetOCIRepositoryStore(ctx context.Context, registryDomain, repositoryName s
 	// Save this in case we get asked again for the same registry.
 	// (A subsequent call is common for provider installation since there
 	// are several independent steps that all request stores separately.)
-	ociRepos[key] = repo
+	// This replaces any store built with other credentials.
+	ociRepos[key] = ociRepoEntry{store: repo, credSource: credSource}
 
 	// NOTE: At this point we don't yet know if the named repository actually exists
 	// in the registry. The caller will find that out when they try to interact
@@ -130,6 +152,17 @@ func GetOCIRepositoryStore(ctx context.Context, registryDomain, repositoryName s
 }
 
 func getOCIRepositoryORASClient(ctx context.Context, registryDomain, repositoryName string, credsPolicy ociauthconfig.CredentialsConfigs) (*orasAuth.Client, error) {
+	credSource, err := ociCredentialsSourceForRepository(ctx, registryDomain, repositoryName, credsPolicy)
+	if err != nil {
+		return nil, err
+	}
+	return newOCIRepositoryORASClient(ctx, registryDomain, credSource), nil
+}
+
+// ociCredentialsSourceForRepository selects the credentials source credsPolicy
+// gives the repository, nil when it gives none. Selecting a source never runs
+// a credential helper.
+func ociCredentialsSourceForRepository(ctx context.Context, registryDomain, repositoryName string, credsPolicy ociauthconfig.CredentialsConfigs) (ociauthconfig.CredentialsSource, error) {
 	// ORAS-Go has a bit of an impedence mismatch with us in that it thinks of credentials
 	// as being a per-registry thing rather than a per-repository thing, so we deal with
 	// the credSource resolution ourselves here and then just return whatever we found to
@@ -137,10 +170,16 @@ func getOCIRepositoryORASClient(ctx context.Context, registryDomain, repositoryN
 	// repository per client so this is just a little inconvenient and not a practical problem.
 	credSource, err := credsPolicy.CredentialsSourceForRepository(ctx, registryDomain, repositoryName)
 	if ociauthconfig.IsCredentialsNotFoundError(err) {
-		credSource = nil // we'll just try without any credentials, then
+		return nil, nil // we'll just try without any credentials, then
 	} else if err != nil {
 		return nil, fmt.Errorf("finding credentials for %q: %w", registryDomain, err)
 	}
+	return credSource, nil
+}
+
+// newOCIRepositoryORASClient builds a client for a repository on registryDomain
+// that authenticates with credSource, or anonymously when credSource is nil.
+func newOCIRepositoryORASClient(ctx context.Context, registryDomain string, credSource ociauthconfig.CredentialsSource) *orasAuth.Client {
 	return &orasAuth.Client{
 		Client: httpclient.New(ctx), // the underlying HTTP client to use, preconfigured with OpenTofu's User-Agent string
 		Credential: func(ctx context.Context, hostport string) (orasAuth.Credential, error) {
@@ -162,7 +201,7 @@ func getOCIRepositoryORASClient(ctx context.Context, registryDomain, repositoryN
 			return creds.ToORASCredential(), nil
 		},
 		Cache: orasAuth.NewCache(),
-	}, nil
+	}
 }
 
 // ociRepositoryStore represents the combined needs of both
