@@ -7,6 +7,7 @@ package oci
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"strings"
@@ -144,6 +145,146 @@ func TestGetOciRepositoryNoPing(t *testing.T) {
 	if repo.Reference.Repository != repositoryName {
 		t.Errorf("wrong repository name; got %q, want %q", repo.Reference.Repository, repositoryName)
 	}
+}
+
+// TestGetOCIRepositoryStore_SameSourceReusesStore verifies that a second call
+// whose policy selects a source equal to the one the cached store was built
+// with returns that same store, whether the policy object is the same one or
+// was built again from the same configuration.
+func TestGetOCIRepositoryStore_SameSourceReusesStore(t *testing.T) {
+	const domain = "registry.example.com"
+	static := func() ociauthconfig.CredentialsConfigs {
+		return ociauthconfig.NewCredentialsConfigs([]ociauthconfig.CredentialsConfig{
+			&testPerRepoCredentialsConfig{
+				domain: domain,
+				repos: map[string]ociauthconfig.Credentials{
+					"reuse-static": ociauthconfig.NewBasicAuthCredentials("user", "password"),
+				},
+			},
+		})
+	}
+	none := func() ociauthconfig.CredentialsConfigs {
+		return ociauthconfig.NewCredentialsConfigs(nil)
+	}
+
+	for _, tc := range []struct {
+		name, repo string
+		policy     func() ociauthconfig.CredentialsConfigs
+	}{
+		{"static credentials", "reuse-static", static},
+		{"no credentials", "reuse-none", none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := getStore(t, domain, tc.repo, tc.policy())
+			if got := getStore(t, domain, tc.repo, tc.policy()); got != first {
+				t.Error("a policy built again from the same configuration got a new store; want the cached one")
+			}
+		})
+	}
+}
+
+// TestGetOCIRepositoryStore_OtherSourceReplacesStore verifies that a call
+// whose policy selects a source other than the one the cached store was built
+// with gets a new store, and that the new store replaces the cached one.
+func TestGetOCIRepositoryStore_OtherSourceReplacesStore(t *testing.T) {
+	const domain = "registry.example.com"
+	static := func(repo, password string) ociauthconfig.CredentialsConfigs {
+		return ociauthconfig.NewCredentialsConfigs([]ociauthconfig.CredentialsConfig{
+			&testPerRepoCredentialsConfig{
+				domain: domain,
+				repos: map[string]ociauthconfig.Credentials{
+					repo: ociauthconfig.NewBasicAuthCredentials("user", password),
+				},
+			},
+		})
+	}
+	none := ociauthconfig.NewCredentialsConfigs(nil)
+
+	for _, tc := range []struct {
+		name, repo    string
+		before, after ociauthconfig.CredentialsConfigs
+	}{
+		{"changed static credentials", "replace-static", static("replace-static", "old"), static("replace-static", "new")},
+		{"none to some", "replace-none-to-some", none, static("replace-none-to-some", "password")},
+		{"some to none", "replace-some-to-none", static("replace-some-to-none", "password"), none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := getStore(t, domain, tc.repo, tc.before)
+			after := getStore(t, domain, tc.repo, tc.after)
+			if after == before {
+				t.Fatal("a policy selecting another credentials source got the cached store; want a new one")
+			}
+			if got := getStore(t, domain, tc.repo, tc.after); got != after {
+				t.Error("the new store was not cached in place of the old one")
+			}
+		})
+	}
+}
+
+// TestGetOCIRepositoryStore_HelperSourceNeverReusesStore verifies that a
+// Docker-style credential helper source gets a new store at each call, even
+// from the same policy: the cached store holds the token issued for the
+// helper's earlier answer, and only asking the helper again tells whether that
+// answer still stands. Selecting a helper source does not run the helper, so
+// none needs to exist.
+func TestGetOCIRepositoryStore_HelperSourceNeverReusesStore(t *testing.T) {
+	const domain = "registry.example.com"
+	helper := ociauthconfig.NewCredentialsConfigs([]ociauthconfig.CredentialsConfig{
+		ociauthconfig.NewGlobalDockerCredentialHelperCredentialsConfig("test fixture", "fake-for-testing"),
+	})
+	first := getStore(t, domain, "helper", helper)
+	if got := getStore(t, domain, "helper", helper); got == first {
+		t.Error("a credential helper source got the cached store; want a new one")
+	}
+}
+
+// TestGetOCIRepositoryStore_SelectionErrorKeepsStore verifies that a policy
+// that fails to select a source returns its error rather than the cached
+// store, and leaves that store in place for the next policy that selects its
+// credentials.
+func TestGetOCIRepositoryStore_SelectionErrorKeepsStore(t *testing.T) {
+	const domain = "registry.example.com"
+	credentials := &testPerRepoCredentialsConfig{
+		domain: domain,
+		repos: map[string]ociauthconfig.Credentials{
+			"selection-error": ociauthconfig.NewBasicAuthCredentials("user", "password"),
+		},
+	}
+	static := ociauthconfig.NewCredentialsConfigs([]ociauthconfig.CredentialsConfig{credentials})
+	// A failure is reported only beside a source another configuration gave:
+	// with none, the policy reports that it found no credentials instead.
+	failing := ociauthconfig.NewCredentialsConfigs([]ociauthconfig.CredentialsConfig{testFailingCredentialsConfig{}, credentials})
+
+	first := getStore(t, domain, "selection-error", static)
+	store, err := GetOCIRepositoryStore(t.Context(), domain, "selection-error", failing)
+	if err == nil || !strings.Contains(err.Error(), "fixture cannot select") {
+		t.Fatalf("a policy that fails to select: store %v, error %v; want its error", store, err)
+	}
+	if got := getStore(t, domain, "selection-error", static); got != first {
+		t.Error("the cached store did not survive a failed selection")
+	}
+}
+
+// testFailingCredentialsConfig fails to select a source for any repository.
+type testFailingCredentialsConfig struct{}
+
+func (testFailingCredentialsConfig) CredentialsSourcesForRepository(context.Context, string, string) iter.Seq2[ociauthconfig.CredentialsSource, error] {
+	return func(yield func(ociauthconfig.CredentialsSource, error) bool) {
+		yield(nil, errors.New("fixture cannot select"))
+	}
+}
+
+func (testFailingCredentialsConfig) CredentialsConfigLocationForUI() string {
+	return "failing test fixture"
+}
+
+func getStore(t *testing.T, registryDomain, repositoryName string, credsPolicy ociauthconfig.CredentialsConfigs) ociRepositoryStore {
+	t.Helper()
+	store, err := GetOCIRepositoryStore(t.Context(), registryDomain, repositoryName, credsPolicy)
+	if err != nil {
+		t.Fatalf("failed creating oci repository store: %s", err)
+	}
+	return store
 }
 
 // testPerRepoCredentialsConfig is a test-only implementation of
