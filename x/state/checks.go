@@ -140,14 +140,12 @@ func parseCheckStatus(status string) (checks.Status, error) {
 }
 
 // parseConfigCheckable and parseCheckable are the inverses of the encoders in
-// states/statefile/version4.go — implemented for the kinds a non-core caller
-// can currently produce: input variables (validation rules) and resources
-// (preconditions and postconditions, on managed and data resources alike).
-// The others report what they are rather than guessing.
+// states/statefile/version4.go, for every kind the section holds: input
+// variables (validation rules), resources (preconditions and postconditions,
+// on managed and data resources alike), output values (preconditions) and
+// check blocks.
 func parseConfigCheckable(kind addrs.CheckableKind, addr string) (addrs.ConfigCheckable, error) {
-	switch kind {
-	case addrs.CheckableInputVariable:
-	case addrs.CheckableResource:
+	if kind == addrs.CheckableResource {
 		// The decoder's own trick: a configuration address is an object
 		// address with no instance keys, so it parses as one, and keys that
 		// do not survive ConfigCheckable() were never a configuration address.
@@ -160,26 +158,25 @@ func parseConfigCheckable(kind addrs.CheckableKind, addr string) (addrs.ConfigCh
 			return nil, fmt.Errorf("a configuration address carries no instance keys")
 		}
 		return cfg, nil
-	default:
-		return nil, fmt.Errorf("checkable kind %q cannot be built through this API yet", kind)
 	}
-	prefix, name, err := splitVariableAddr(addr)
-	if err != nil {
-		return nil, err
-	}
-	modInst, err := parseModulePrefix(prefix)
+	modInst, name, err := parseNamedCheckable(kind, addr)
 	if err != nil {
 		return nil, err
 	}
 	// Module(), not the instance: a configuration object covers every instance
 	// of its module, so the keys are dropped here and only here.
-	return addrs.ConfigInputVariable{Module: modInst.Module(), Variable: addrs.InputVariable{Name: name}}, nil
+	mod := modInst.Module()
+	switch kind {
+	case addrs.CheckableOutputValue:
+		return addrs.ConfigOutputValue{Module: mod, OutputValue: addrs.OutputValue{Name: name}}, nil
+	case addrs.CheckableCheck:
+		return addrs.ConfigCheck{Module: mod, Check: addrs.Check{Name: name}}, nil
+	}
+	return addrs.ConfigInputVariable{Module: mod, Variable: addrs.InputVariable{Name: name}}, nil
 }
 
 func parseCheckable(kind addrs.CheckableKind, addr string) (addrs.Checkable, error) {
-	switch kind {
-	case addrs.CheckableInputVariable:
-	case addrs.CheckableResource:
+	if kind == addrs.CheckableResource {
 		// A resource instance address has a parser of its own, the one the
 		// statefile decoder uses, so an address accepted here is exactly an
 		// address that decodes back.
@@ -188,32 +185,56 @@ func parseCheckable(kind addrs.CheckableKind, addr string) (addrs.Checkable, err
 			return nil, diags.Err()
 		}
 		return parsed, nil
-	default:
-		return nil, fmt.Errorf("checkable kind %q cannot be built through this API yet", kind)
 	}
-	prefix, name, err := splitVariableAddr(addr)
+	modInst, name, err := parseNamedCheckable(kind, addr)
 	if err != nil {
 		return nil, err
 	}
-	modInst, err := parseModulePrefix(prefix)
-	if err != nil {
-		return nil, err
+	switch kind {
+	case addrs.CheckableOutputValue:
+		return addrs.OutputValue{Name: name}.Absolute(modInst), nil
+	case addrs.CheckableCheck:
+		return addrs.Check{Name: name}.Absolute(modInst), nil
 	}
 	return addrs.AbsInputVariableInstance{Module: modInst, Variable: addrs.InputVariable{Name: name}}, nil
 }
 
-// splitVariableAddr splits "module.a[0].module.b.var.x" into the module prefix
-// "module.a[0].module.b" and the name "x".
-func splitVariableAddr(addr string) (prefix, name string, err error) {
-	idx := strings.LastIndex(addr, "var.")
-	if idx < 0 {
-		return "", "", fmt.Errorf("not an input-variable address")
+// parseNamedCheckable takes apart the address of a checkable that is a keyword
+// and a name within a module: "var.x", "output.x" or "check.x". The statefile
+// decoder's parser is not used for these: it indexes past the end of an
+// address that stops at the keyword.
+func parseNamedCheckable(kind addrs.CheckableKind, addr string) (addrs.ModuleInstance, string, error) {
+	var keyword, what string
+	switch kind {
+	case addrs.CheckableInputVariable:
+		keyword, what = "var", "an input-variable"
+	case addrs.CheckableOutputValue:
+		keyword, what = "output", "an output-value"
+	case addrs.CheckableCheck:
+		keyword, what = "check", "a check-block"
+	default:
+		return nil, "", fmt.Errorf("checkable kind %q cannot be built through this API", kind)
 	}
-	name = addr[idx+len("var."):]
+	prefix, name, ok := splitNamedAddr(addr, keyword)
+	if !ok {
+		return nil, "", fmt.Errorf("not %s address", what)
+	}
+	modInst, err := parseModulePrefix(prefix)
+	return modInst, name, err
+}
+
+// splitNamedAddr splits "module.a[0].module.b.var.x" at the keyword "var" into
+// the module prefix "module.a[0].module.b" and the name "x".
+func splitNamedAddr(addr, keyword string) (prefix, name string, ok bool) {
+	idx := strings.LastIndex(addr, keyword+".")
+	if idx < 0 || (idx > 0 && addr[idx-1] != '.') {
+		return "", "", false
+	}
+	name = addr[idx+len(keyword)+1:]
 	if name == "" || strings.ContainsAny(name, ".[") {
-		return "", "", fmt.Errorf("not an input-variable address")
+		return "", "", false
 	}
-	return strings.TrimSuffix(addr[:idx], "."), name, nil
+	return strings.TrimSuffix(addr[:idx], "."), name, true
 }
 
 // parseModulePrefix parses the module-instance half through OpenTofu's own

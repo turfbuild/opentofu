@@ -46,6 +46,29 @@ func TestNewCheckResultsRoundTrips(t *testing.T) {
 			{ObjectAddr: "module.leaf[1].data.local_file.f", Status: "unknown"},
 		},
 	}, {
+		ObjectKind: "check",
+		ConfigAddr: "check.healthy",
+		Status:     "fail",
+		Objects: []CheckResultObjectInput{
+			{ObjectAddr: "check.healthy", Status: "fail", FailureMessages: []string{"It is not healthy."}},
+		},
+	}, {
+		// A module named for the keyword, so the split takes the last one.
+		ObjectKind: "check",
+		ConfigAddr: "module.check.check.healthy",
+		Status:     "unknown",
+		Objects: []CheckResultObjectInput{
+			{ObjectAddr: `module.check["a"].check.healthy`, Status: "unknown"},
+			{ObjectAddr: `module.check["b"].check.healthy`, Status: "pass"},
+		},
+	}, {
+		ObjectKind: "output",
+		ConfigAddr: "module.leaf.output.url",
+		Status:     "pass",
+		Objects: []CheckResultObjectInput{
+			{ObjectAddr: "module.leaf[0].output.url", Status: "pass"},
+		},
+	}, {
 		// An empty expansion: a checkable with no objects at all.
 		ObjectKind: "resource",
 		ConfigAddr: "random_integer.zero",
@@ -124,7 +147,9 @@ func TestNewCheckResultsRefuses(t *testing.T) {
 	}{
 		{"an unknown kind", CheckResultInput{ObjectKind: "widget", ConfigAddr: "var.x", Status: "pass"}, "checkable object kind"},
 		{"an unknown status", CheckResultInput{ObjectKind: "var", ConfigAddr: "var.x", Status: "maybe"}, "check status"},
-		{"a kind with no builder yet", CheckResultInput{ObjectKind: "check", ConfigAddr: "check.c", Status: "pass"}, "cannot be built"},
+		{"a check address that stops at the keyword", CheckResultInput{ObjectKind: "check", ConfigAddr: "check", Status: "pass"}, "check-block address"},
+		{"a check address with a longer word for the keyword", CheckResultInput{ObjectKind: "check", ConfigAddr: "precheck.c", Status: "pass"}, "check-block address"},
+		{"an address that is not an output", CheckResultInput{ObjectKind: "output", ConfigAddr: "check.c", Status: "pass"}, "output-value address"},
 		{"an address that is not a variable", CheckResultInput{ObjectKind: "var", ConfigAddr: "random_pet.p", Status: "pass"}, "input-variable address"},
 		{"a resource configuration address with keys", CheckResultInput{ObjectKind: "resource", ConfigAddr: "random_pet.p[0]", Status: "pass"}, "no instance keys"},
 		{"a module configuration address with keys", CheckResultInput{ObjectKind: "resource", ConfigAddr: "module.m[0].random_pet.p", Status: "pass"}, "no instance keys"},
