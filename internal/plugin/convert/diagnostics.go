@@ -50,6 +50,8 @@ func AppendProtoDiag(diags []*proto.Diagnostic, d interface{}) []*proto.Diagnost
 		diags = append(diags, d)
 	case []*proto.Diagnostic:
 		diags = append(diags, d...)
+	case tfdiags.Diagnostics:
+		diags = append(diags, diagnosticsToProto(d)...)
 	}
 	return diags
 }
