@@ -8,7 +8,6 @@ package getmodules
 import (
 	"context"
 	"fmt"
-	"maps"
 
 	getter "github.com/hashicorp/go-getter"
 
@@ -46,11 +45,11 @@ func NewPackageFetcher(ctx context.Context, env PackageFetcherEnvironment) *Pack
 
 	var httpClient = httpclient.New(ctx)
 
-	// We use goGetterGetters as our starting point for the available
+	// We use newGoGetterGetters as our starting point for the available
 	// getters, but some need to be instantiated dynamically based on
-	// the given "env". We shallow-copy the source map so that multiple
-	// instances of PackageFetcher don't clobber each other's getters.
-	getters := maps.Clone(goGetterGetters)
+	// the given "env". Each PackageFetcher has getters of its own, so that
+	// multiple instances don't clobber each other's.
+	getters := newGoGetterGetters()
 
 	// The OCI Distribution getter needs to acquire credentials based on
 	// centrally-configured policy, encapsulated in env.OCIRepositoryStore.

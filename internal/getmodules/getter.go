@@ -91,22 +91,29 @@ var goGetterDecompressorMediaTypes = map[string]string{
 	"archive/zip": "zip",
 }
 
-// goGetterGetters is an initial table of getters that we use as a starting
-// point when building a _real_ table of getters to pass into a
+// newGoGetterGetters returns an initial table of getters that we use as a
+// starting point when building a _real_ table of getters to pass into a
 // [reusingGetter] instance.
+//
+// Every call returns new getters, never shared ones: [getter.Client.Get]
+// records the client inside each getter it is given, so two
+// [PackageFetcher] instances used at once in one process must not have a
+// getter in common.
 //
 // The elements mapped to nil here are those which are populated dynamically
 // based on arguments to [NewPackageFetcher], included here only so it's
 // easier to refer to the entire list of supported getter keys in one place.
-var goGetterGetters = map[string]getter.Getter{
-	"file":  new(getter.FileGetter),
-	"gcs":   new(getter.GCSGetter),
-	"git":   new(getter.GitGetter),
-	"hg":    new(getter.HgGetter),
-	"http":  nil, // configured dynamically in NewPackageFetcher
-	"https": nil, // configured dynamically in NewPackageFetcher
-	"oci":   nil, // configured dynamically using [PackageFetcherEnvironment.OCIRepositoryStore]
-	"s3":    new(getter.S3Getter),
+func newGoGetterGetters() map[string]getter.Getter {
+	return map[string]getter.Getter{
+		"file":  new(getter.FileGetter),
+		"gcs":   new(getter.GCSGetter),
+		"git":   new(getter.GitGetter),
+		"hg":    new(getter.HgGetter),
+		"http":  nil, // configured dynamically in NewPackageFetcher
+		"https": nil, // configured dynamically in NewPackageFetcher
+		"oci":   nil, // configured dynamically using [PackageFetcherEnvironment.OCIRepositoryStore]
+		"s3":    new(getter.S3Getter),
+	}
 }
 
 // A reusingGetter is a helper for the module installer that remembers
